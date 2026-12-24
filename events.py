@@ -120,6 +120,29 @@ def fetch_fomc_official_events() -> List[Dict[str, str]]:
         "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12
     }
 
+    def build_fomc_event(yr: int, mon_raw: str, date_raw: str, extra_text: str = "") -> Optional[Dict[str, str]]:
+        # Skip non-rate-decision meetings (e.g., 2027-10-26/27 Monetary Policy Strategy Meeting)
+        if "strategy meeting" in extra_text.lower():
+            return None
+        mon_clean = mon_raw.strip().lower()
+        # Handle split months like Jan/Feb, Apr/May, Oct/Nov where day 2 is in second month
+        target_mon_str = mon_clean.split("/")[1].strip() if "/" in mon_clean else mon_clean
+        if target_mon_str not in months:
+            return None
+        clean_date = date_raw.strip().replace("*", "")
+        if any(skip in clean_date.lower() for skip in ("notation", "cancel")):
+            return None
+        m_day = re.search(r"(?:[0-9]+-)?([0-9]+)", clean_date)
+        if not m_day:
+            return None
+        return {
+            "date": f"{yr:04d}-{months[target_mon_str]:02d}-{int(m_day.group(1)):02d}",
+            "event": "US Fed FOMC Rate Decision",
+            "category": "CENTRAL_BANK",
+            "country": "US",
+            "impact": "HIGH",
+        }
+
     if BeautifulSoup is not None:
         soup = BeautifulSoup(html, "html.parser")
         for panel in soup.find_all("div", class_="panel"):
@@ -136,66 +159,30 @@ def fetch_fomc_official_events() -> List[Dict[str, str]]:
                 date_elem = row.find("div", class_=re.compile(r"fomc-meeting__date"))
                 if not (mon_elem and date_elem):
                     continue
-                mon_text = mon_elem.text.strip().lower()
-                # Handle split months like Jan/Feb, Apr/May, Oct/Nov where day 2 is in second month
-                if "/" in mon_text:
-                    target_mon_str = mon_text.split("/")[1].strip()
-                else:
-                    target_mon_str = mon_text
-
-                if target_mon_str not in months:
-                    continue
-                mon = months[target_mon_str]
-
-                date_text = date_elem.text.strip().replace("*", "")
-                if "notation" in date_text.lower():
-                    continue
-                m_day = re.search(r"(?:[0-9]+-)?([0-9]+)", date_text)
-                if not m_day:
-                    continue
-                day = int(m_day.group(1))
-
-                dt_str = f"{yr:04d}-{mon:02d}-{day:02d}"
-                events.append({
-                    "date": dt_str,
-                    "event": "US Fed FOMC Rate Decision",
-                    "category": "CENTRAL_BANK",
-                    "country": "US",
-                    "impact": "HIGH"
-                })
+                ev = build_fomc_event(yr, mon_elem.text, date_elem.text, row.get_text(" ", strip=True))
+                if ev:
+                    events.append(ev)
     else:
         # Regex fallback parser
         year_blocks = re.findall(r"(\d{4})\s+FOMC Meetings(.*?)(?=<div class=[\"']panel|\Z)", html, re.DOTALL | re.IGNORECASE)
         for yr_str, block in year_blocks:
             yr = int(yr_str)
-            row_matches = re.findall(
-                r"class=[\"'][^\"']*fomc-meeting__month[^\"']*[\"'][^>]*>.*?<strong>([A-Za-z/]+)</strong>.*?class=[\"'][^\"']*fomc-meeting__date[^\"']*[\"'][^>]*>([^<]+)",
+            row_blocks = re.findall(
+                r"(class=[\"'][^\"']*fomc-meeting__month[^\"']*[\"'][^>]*>.*?)(?=class=[\"'][^\"']*fomc-meeting__month|\Z)",
                 block,
-                re.DOTALL | re.IGNORECASE
+                re.DOTALL | re.IGNORECASE,
             )
-            for mon_name, date_str in row_matches:
-                mon_clean = mon_name.strip().lower()
-                if "/" in mon_clean:
-                    target_mon_str = mon_clean.split("/")[1].strip()
-                else:
-                    target_mon_str = mon_clean
-                if target_mon_str not in months:
+            for row_html in row_blocks:
+                m_row = re.search(
+                    r"class=[\"'][^\"']*fomc-meeting__month[^\"']*[\"'][^>]*>.*?<strong>([A-Za-z/]+)</strong>.*?class=[\"'][^\"']*fomc-meeting__date[^\"']*[\"'][^>]*>([^<]+)",
+                    row_html,
+                    re.DOTALL | re.IGNORECASE,
+                )
+                if not m_row:
                     continue
-                mon = months[target_mon_str]
-                clean_date = date_str.strip().replace("*", "")
-                if "notation" in clean_date.lower():
-                    continue
-                m_day = re.search(r"(?:[0-9]+-)?([0-9]+)", clean_date)
-                if not m_day:
-                    continue
-                day = int(m_day.group(1))
-                events.append({
-                    "date": f"{yr:04d}-{mon:02d}-{day:02d}",
-                    "event": "US Fed FOMC Rate Decision",
-                    "category": "CENTRAL_BANK",
-                    "country": "US",
-                    "impact": "HIGH"
-                })
+                ev = build_fomc_event(yr, m_row.group(1), m_row.group(2), row_html)
+                if ev:
+                    events.append(ev)
 
     logging.info("Successfully parsed %d official FOMC meetings from federalreserve.gov.", len(events))
     return events

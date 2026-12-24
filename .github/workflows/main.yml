@@ -29,6 +29,7 @@ jobs:
 
       # Commit and push all changed files if changes exist
       - name: GIT Commit Build Artifacts
+        if: github.event_name != 'pull_request'
         run: |
           git config --global user.name "${{ env.CI_COMMIT_AUTHOR }}"
           git config --global user.email "shikharvaish28@users.noreply.github.com"
