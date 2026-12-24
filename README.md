@@ -8,10 +8,21 @@ Standardized calendars of market holidays and high-impact macroeconomic events f
 
 ### A. NSE Trading Holidays (`nse_holidays.csv`)
 * **File**: [`nse_holidays.csv`](https://github.com/citadel-hq/nse_holidays/blob/main/nse_holidays.csv)
-* **Description**: Official list of NSE F&O and equity trading holidays.
+* **Description**: Official list of NSE F&O and equity trading holidays (shared with BSE).
 * **Format**: `DD-Mon-YYYY` (e.g. `26-Jan-2026`).
 
-### B. High-Impact Macro Events Calendar (`nse_macro_events.csv`)
+### B. MCX Trading Holidays (`mcx_holidays.csv`)
+* **File**: [`mcx_holidays.csv`](https://github.com/citadel-hq/nse_holidays/blob/main/mcx_holidays.csv)
+* **Description**: MCX commodity trading holidays with separate Morning (`09:00–17:00 IST`) and Evening (`17:00–23:30/23:55 IST`) session statuses, including weekend holidays and partial-session closures (such as New Year's Day evening closure and festive morning closures).
+* **Schema**:
+  | Column | Type | Example | Description |
+  |---|---|---|---|
+  | `date` | String (`YYYY-MM-DD`) | `2026-03-03` | Holiday date in ISO format |
+  | `holiday` | String | `Holi` | Official holiday description |
+  | `morning_session` | String (`Open` \| `Closed`) | `Closed` | MCX morning session status (09:00–17:00 IST) |
+  | `evening_session` | String (`Open` \| `Closed`) | `Open` | MCX evening session status (17:00–23:30/23:55 IST) |
+
+### C. High-Impact Macro Events Calendar (`nse_macro_events.csv`)
 * **File**: [`nse_macro_events.csv`](https://github.com/citadel-hq/nse_holidays/blob/main/nse_macro_events.csv)
 * **Description**: Confirmed and rolling high-impact macroeconomic and political events for India and major global market drivers:
   * **Union Budgets** (Annual February & post-election July budgets)
@@ -49,7 +60,7 @@ pip install -r requirements.txt
 
 ### Manual Synchronization
 ```bash
-python holidays.py   # Updates nse_holidays.csv
+python holidays.py   # Updates nse_holidays.csv and mcx_holidays.csv
 python events.py     # Updates nse_macro_events.csv
 ```
 

@@ -1,4 +1,4 @@
-name: Update Latest NSE Holidays and Macro Events
+name: Update Latest NSE & MCX Holidays and Macro Events
 on:
   push:
     branches:
@@ -14,7 +14,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     env:
-      CI_COMMIT_MESSAGE: Update latest NSE holidays and macro events
+      CI_COMMIT_MESSAGE: Update latest NSE, MCX holidays and macro events
       CI_COMMIT_AUTHOR: shikharvaish28
     steps:
       - uses: actions/checkout@v3
@@ -24,7 +24,7 @@ jobs:
           python-version: '3.10.x'
       - run: python --version
       - run: pip install -r requirements.txt
-      - run: python holidays.py
+      - run: python holidays.py  # Updates both nse_holidays.csv and mcx_holidays.csv
       - run: python events.py
 
       # Commit and push all changed files if changes exist
