@@ -1,9 +1,10 @@
 import json
 import logging
 import os
+import sys
 import urllib.request
-from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional
+from datetime import date, datetime, timedelta, timezone
+from typing import Dict, List, Optional, Set
 
 import pandas as pd
 from bs4 import BeautifulSoup
@@ -154,27 +155,104 @@ def _fetch_groww_mcx_holidays() -> List[Dict[str, str]]:
     return records
 
 
-def fetch_and_save_holidays() -> List[Dict]:
-    """Fetch NSE F&O trading holidays and save them to nse_holidays.csv."""
+def _load_existing_nse_holidays(csv_path: str = NSE_CSV_PATH) -> Set[date]:
+    """Load existing NSE holiday dates from disk (supporting DD-Mon-YYYY and YYYY-MM-DD)."""
+    dates: Set[date] = set()
+    if not os.path.exists(csv_path):
+        return dates
+    with open(csv_path, "r", encoding="utf-8") as f:
+        for line in f:
+            text = line.strip()
+            if not text or text.startswith("#") or text.lower() == "date":
+                continue
+            parsed = _parse_date(text)
+            if parsed is not None:
+                dates.add(parsed.date())
+    return dates
+
+
+MIN_HOLIDAYS_PER_YEAR = 8
+MAX_HOLIDAY_LOSS_PER_YEAR = 3
+
+
+def merge_holidays_by_year(existing: Set[date], fetched: Set[date]) -> tuple[Set[date], List[str]]:
+    """Replace each calendar year present in fetched; keep years absent from fetched.
+
+    Guard against truncated fetches: if a fetched year has < 8 dates or loses > 3 dates
+    compared to existing, keep the old list and return alert messages.
+    """
+    existing_by_year: Dict[int, Set[date]] = {}
+    for d in existing:
+        existing_by_year.setdefault(d.year, set()).add(d)
+
+    fetched_by_year: Dict[int, Set[date]] = {}
+    for d in fetched:
+        fetched_by_year.setdefault(d.year, set()).add(d)
+
+    alerts: List[str] = []
+    merged_by_year = {yr: set(ds) for yr, ds in existing_by_year.items()}
+    for yr, new_ds in sorted(fetched_by_year.items()):
+        old_ds = existing_by_year.get(yr, set())
+        if len(new_ds) < MIN_HOLIDAYS_PER_YEAR or (old_ds and len(old_ds) - len(new_ds) > MAX_HOLIDAY_LOSS_PER_YEAR):
+            alerts.append(
+                f"Truncated NSE holiday fetch for {yr}: got {len(new_ds)} date(s), "
+                f"had {len(old_ds)}; keeping existing holiday list."
+            )
+            continue
+        merged_by_year[yr] = set(new_ds)
+
+    if alerts:
+        return set(existing), alerts
+    merged: Set[date] = set()
+    for ds in merged_by_year.values():
+        merged.update(ds)
+    return merged, alerts
+
+
+def fetch_and_save_holidays(csv_path: str = NSE_CSV_PATH) -> List[Dict]:
+    """Fetch NSE F&O trading holidays, replace fetched years while keeping history, and save.
+
+    Raises RuntimeError on fetch, parse, or truncation failure so callers exit non-zero.
+    """
+    logging.info("Fetching holidays from NSE")
     try:
-        logging.info("Fetching holidays from NSE")
-        holidays = nse_holidays().get('FO', [])
-        if not holidays:
-            raise ValueError("No 'FO' key found in the response")
-
-        holidays_df = pd.DataFrame(holidays)
-        holidays_df = holidays_df[['tradingDate']]
-        holidays_df.to_csv(NSE_CSV_PATH, index=False, header=False)
-        logging.info("Holidays saved to %s successfully", NSE_CSV_PATH)
-        return holidays
-
-    except ValueError as e:
-        logging.error(f"Value error: {e}")
-    except json.decoder.JSONDecodeError as e:
-        logging.error(f"JSON decode error: {e}")
+        resp = nse_holidays()
+        holidays = resp.get("FO", []) if isinstance(resp, dict) else []
     except Exception as e:
-        logging.error(f"An unexpected error occurred: {e}")
-    return []
+        logging.error("Failed to fetch NSE holidays: %s", e)
+        raise RuntimeError(f"NSE holiday fetch failed: {e}") from e
+
+    if not holidays:
+        logging.error("No 'FO' key or empty holiday list returned from NSE")
+        raise RuntimeError("No 'FO' holidays returned from NSE")
+
+    fetched_dates: Set[date] = set()
+    for item in holidays:
+        raw = str(item.get("tradingDate", "")).strip()
+        parsed = _parse_date(raw)
+        if parsed is not None:
+            fetched_dates.add(parsed.date())
+
+    if not fetched_dates:
+        raise RuntimeError("Parsed zero valid dates from NSE 'FO' holiday payload")
+
+    existing_dates = _load_existing_nse_holidays(csv_path)
+    merged_dates_set, alerts = merge_holidays_by_year(existing_dates, fetched_dates)
+    if alerts:
+        for msg in alerts:
+            logging.error(msg)
+        raise RuntimeError("; ".join(alerts))
+
+    merged_dates = sorted(merged_dates_set)
+    with open(csv_path, "w", encoding="utf-8", newline="\n") as f:
+        for d in merged_dates:
+            f.write(d.strftime("%d-%b-%Y") + "\n")
+
+    logging.info(
+        "Holidays saved to %s (%d total: %d existing, %d fetched)",
+        csv_path, len(merged_dates), len(existing_dates), len(fetched_dates),
+    )
+    return holidays
 
 
 def fetch_and_save_mcx_holidays(nse_fo_holidays: Optional[List[Dict]] = None) -> None:
@@ -257,5 +335,9 @@ def fetch_and_save_mcx_holidays(nse_fo_holidays: Optional[List[Dict]] = None) ->
 
 
 if __name__ == '__main__':
-    fo_holidays = fetch_and_save_holidays()
+    try:
+        fo_holidays = fetch_and_save_holidays()
+    except Exception as exc:
+        logging.error("Aborting holiday sync: %s", exc)
+        sys.exit(1)
     fetch_and_save_mcx_holidays(fo_holidays)
