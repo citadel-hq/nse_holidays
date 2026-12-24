@@ -21,11 +21,15 @@ import sys
 import urllib.request
 from datetime import datetime, date, timedelta, timezone
 from typing import Dict, List, Optional, Set, Tuple
+from zoneinfo import ZoneInfo
 
 try:
     from bs4 import BeautifulSoup
 except ImportError:
     BeautifulSoup = None
+
+IST = ZoneInfo("Asia/Kolkata")
+ET = ZoneInfo("America/New_York")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
@@ -46,6 +50,9 @@ STATIC_SEED_EVENTS: List[Dict[str, str]] = [
     {"date": "2024-07-23", "event": "Union Full Budget 2024", "category": "BUDGET", "country": "IN", "impact": "CRITICAL"},
     {"date": "2025-02-01", "event": "Union Budget 2025", "category": "BUDGET", "country": "IN", "impact": "CRITICAL"},
     {"date": "2026-02-01", "event": "Union Budget 2026", "category": "BUDGET", "country": "IN", "impact": "CRITICAL"},
+    # Provisional Feb 1 date per convention; official parliamentary schedule not yet notified
+    # (https://economictimes.indiatimes.com/news/budget-faqs/union-budget-2027-key-facts-about-when-why-and-how-indias-biggest-financial-event-unfolds-from-presentation-date-to-history/articleshow/136682237.cms).
+    {"date": "2027-02-01", "event": "Union Budget 2027 (Provisional)", "category": "BUDGET", "country": "IN", "impact": "CRITICAL"},
 
     # --- National Elections & Results Counting Days (Verified Historical) ---
     {"date": "2023-05-13", "event": "Karnataka Assembly Election Results", "category": "ELECTION", "country": "IN", "impact": "HIGH"},
@@ -55,26 +62,160 @@ STATIC_SEED_EVENTS: List[Dict[str, str]] = [
     {"date": "2024-10-08", "event": "Haryana & J&K Assembly Election Results", "category": "ELECTION", "country": "IN", "impact": "HIGH"},
     {"date": "2024-11-23", "event": "Maharashtra & Jharkhand Assembly Election Results", "category": "ELECTION", "country": "IN", "impact": "HIGH"},
     {"date": "2025-02-08", "event": "Delhi Assembly Election Results", "category": "ELECTION", "country": "IN", "impact": "HIGH"},
-    {"date": "2025-11-20", "event": "Bihar Assembly Election Results", "category": "ELECTION", "country": "IN", "impact": "HIGH"},
+    {"date": "2025-11-14", "event": "Bihar Assembly Election Results", "category": "ELECTION", "country": "IN", "impact": "HIGH"},
+
+    # --- Corrected RBI announcement dates (see SUPERSEDED_ROWS) ---
+    {"date": "2025-08-06", "event": "RBI MPC Interest Rate Decision", "category": "CENTRAL_BANK", "country": "IN", "impact": "HIGH"},
+    {"date": "2025-10-01", "event": "RBI MPC Interest Rate Decision", "category": "CENTRAL_BANK", "country": "IN", "impact": "HIGH"},
+    {"date": "2026-08-05", "event": "RBI MPC Interest Rate Decision", "category": "CENTRAL_BANK", "country": "IN", "impact": "HIGH"},
+
+    # --- Markers: years with no Lok Sabha counting day. Titles avoid words the trading gates block on. ---
+    *[
+        {"date": f"{year}-01-01", "event": "Calendar marker: no national poll counting this year",
+         "category": "CALENDAR_MARKER", "country": "IN", "impact": "NONE", "family": "NO_NATIONAL_ELECTION"}
+        for year in (2025, 2026, 2027)
+    ],
 ]
+
+# Wrong dates published earlier: (date, word in title). Dropped from every source on each rebuild.
+SUPERSEDED_ROWS = (
+    ("2025-08-08", "rbi"),
+    ("2025-10-08", "rbi"),
+    ("2026-08-07", "rbi"),
+    ("2025-11-20", "bihar"),
+)
+MARKER_FAMILIES = {"NO_NATIONAL_ELECTION", "NO_SECOND_BUDGET"}
+
+
+_STATE_RE = re.compile(
+    r"\b(andhra|arunachal|assam|bihar|chhattisgarh|delhi|goa|gujarat|haryana|himachal|jharkhand|j&k|jammu|karnataka|kerala|"
+    r"madhya pradesh|maharashtra|manipur|meghalaya|mizoram|nagaland|odisha|punjab|rajasthan|sikkim|tamil nadu|tn|"
+    r"telangana|tripura|uttar pradesh|uttarakhand|west bengal|puducherry|assembly|vidhan sabha|state)\b"
+)
+_NATIONAL_KW = ("lok sabha", "general election", "national election", "parliament")
 
 
 def classify_category(event_name: str) -> str:
     """Categorize macro event based on event title keywords."""
     name = event_name.lower()
-    if any(k in name for k in ["rate", "fomc", "fed", "rbi", "monetary policy"]):
-        return "CENTRAL_BANK"
-    if "budget" in name:
-        return "BUDGET"
-    if any(k in name for k in ["election", "vote", "poll"]):
-        return "ELECTION"
+    if any(k in name for k in ["payroll", "unemployment", "jobless", "jolts", "employment change"]):
+        return "LABOR_MARKET"
     if any(k in name for k in ["cpi", "inflation", "pce", "ppi"]):
         return "INFLATION"
     if any(k in name for k in ["gdp", "growth"]):
         return "MACRO_GROWTH"
-    if any(k in name for k in ["payroll", "unemployment", "jobless"]):
-        return "LABOR_MARKET"
+    if "budget" in name:
+        return "BUDGET"
+    if any(k in name for k in ["election", "vote", "poll"]):
+        return "ELECTION"
+    if (
+        re.search(r"\bfomc\b", name)
+        or re.search(r"\brbi\b", name)
+        or any(
+            k in name
+            for k in [
+                "monetary policy",
+                "federal reserve",
+                "interest rate decision",
+                "fed rate",
+                "repo rate",
+                "policy rate",
+                "bank rate",
+                "cash rate",
+            ]
+        )
+    ):
+        return "CENTRAL_BANK"
     return "OTHER_HIGH_IMPACT"
+
+
+COUNTRY_ALIASES = {"INDIA": "IN", "IND": "IN", "USA": "US", "UNITED STATES": "US"}
+VALID_IMPACTS = {"NONE", "LOW", "MEDIUM", "HIGH", "CRITICAL"}
+
+
+def normalize_country(country: str) -> str:
+    raw = country.strip().upper()
+    return COUNTRY_ALIASES.get(raw, raw)
+
+
+def classify_family(event_name: str, category: str, country: str) -> str:
+    """Classify event into an explicit trading-gate family."""
+    t = event_name.lower()
+    cat = category.strip().upper()
+    ctry = normalize_country(country)
+
+    if is_fomc_title(event_name, ctry):
+        return "US_FOMC"
+    if is_rbi_title(event_name, ctry):
+        return "RBI_MPC"
+    indian, state = ctry in ("IN", ""), bool(_STATE_RE.search(t))
+    national = any(k in t for k in _NATIONAL_KW)
+    if cat == "BUDGET" or "budget" in t:
+        return "UNION_BUDGET" if indian and ("union" in t or not state) else "OTHER_HIGH_IMPACT"
+    if "exit poll" in t or "exit-poll" in t:
+        if not indian:
+            return "OTHER_HIGH_IMPACT"
+        return "STATE_EXIT_POLL" if state and not national else "NATIONAL_EXIT_POLL"
+    state_results = indian and state and ("result" in t or "counting" in t) and not any(k in t for k in ("gdp", "cpi", "pmi"))
+    if cat == "ELECTION" or "election" in t or state_results:
+        if not indian:
+            return "OTHER_HIGH_IMPACT"
+        return "STATE_ELECTION" if state and not national else "NATIONAL_ELECTION"
+    if ctry == "US":
+        if cat == "LABOR_MARKET" or any(k in t for k in ("payroll", "unemployment", "jobless", "jolts", "adp")):
+            return "US_LABOR"
+        if cat == "INFLATION" or any(k in t for k in ("cpi", "pce", "ppi", "inflation")):
+            return "US_INFLATION"
+        if cat == "MACRO_GROWTH" or "gdp" in t:
+            return "US_GDP"
+    if ctry == "IN":
+        if cat == "INFLATION" or any(k in t for k in ("cpi", "wpi", "inflation")):
+            return "INDIA_INFLATION"
+        if cat == "MACRO_GROWTH" or "gdp" in t:
+            return "INDIA_GDP"
+    return cat or "OTHER_HIGH_IMPACT"
+
+
+def compute_release_ts_ist(
+    date_str: str,
+    family: str,
+    country: str,
+    existing_ts: str = "",
+) -> str:
+    """Compute IST-aware ISO release timestamp for known macro event families."""
+    if existing_ts.strip():
+        try:
+            dt = datetime.fromisoformat(existing_ts.strip())
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=IST)
+            dt = dt.astimezone(IST)
+            # Keep a stored time only while it still belongs to this date (US evening = next IST day).
+            if (dt.date() - date.fromisoformat(date_str.strip())).days in (0, 1):
+                return dt.isoformat()
+        except ValueError:
+            pass
+    try:
+        d = date.fromisoformat(date_str.strip())
+    except ValueError:
+        return ""
+
+    fam = family.strip().upper()
+    ctry = normalize_country(country)
+    if fam == "US_FOMC":
+        return datetime(d.year, d.month, d.day, 14, 0, tzinfo=ET).astimezone(IST).isoformat()
+    if fam in ("US_LABOR", "US_INFLATION", "US_GDP") or (ctry == "US" and fam != "OTHER_HIGH_IMPACT"):
+        return datetime(d.year, d.month, d.day, 8, 30, tzinfo=ET).astimezone(IST).isoformat()
+    if fam == "UNION_BUDGET":
+        return datetime(d.year, d.month, d.day, 11, 0, tzinfo=IST).isoformat()
+    if fam in ("NATIONAL_ELECTION", "STATE_ELECTION"):
+        return datetime(d.year, d.month, d.day, 8, 0, tzinfo=IST).isoformat()
+    if fam in ("NATIONAL_EXIT_POLL", "STATE_EXIT_POLL"):
+        return datetime(d.year, d.month, d.day, 18, 30, tzinfo=IST).isoformat()
+    if fam == "RBI_MPC":
+        return datetime(d.year, d.month, d.day, 10, 0, tzinfo=IST).isoformat()
+    if fam in ("INDIA_INFLATION", "INDIA_GDP"):
+        return datetime(d.year, d.month, d.day, 16, 0, tzinfo=IST).isoformat()
+    return ""
 
 
 def is_fomc_title(title: str, country: str = "US") -> bool:
@@ -217,11 +358,12 @@ def fetch_api_events() -> List[Dict[str, str]]:
 
                 category = classify_category(event_name)
 
-                # Standardize FOMC rate decision naming
+                # Standardize FOMC rate decision naming and drop duplicate press conference rows
                 if is_fomc_title(event_name, country):
-                    if "press conference" not in event_name.lower():
-                        event_name = "US Fed FOMC Rate Decision"
-                        category = "CENTRAL_BANK"
+                    if "press conference" in event_name.lower():
+                        continue
+                    event_name = "US Fed FOMC Rate Decision"
+                    category = "CENTRAL_BANK"
 
                 fetched_events.append({
                     "date": date_str,
@@ -249,6 +391,8 @@ def load_existing_csv() -> List[Dict[str, str]]:
                 cleaned = {k.strip(): (v.strip() if v else "") for k, v in row.items() if k}
                 if cleaned.get("date"):
                     existing.append(cleaned)
+                elif any(cleaned.values()):
+                    logging.error("Calendar row has no date and will be dropped: %s", cleaned)
     except Exception as e:
         logging.warning("Failed to read existing CSV: %s", e)
     return existing
@@ -286,6 +430,10 @@ def prune_phantom_entries(
         if not d_val:
             pruned.append({**ev, "_prune_reason": "INVALID_DATE_FORMAT"})
             continue
+        title = ev.get("event", "").lower()
+        if any(ev["date"] == day and word in title for day, word in SUPERSEDED_ROWS):
+            pruned.append({**ev, "_prune_reason": "SUPERSEDED_WRONG_DATE"})
+            continue
         valid_records.append(ev)
 
     # Step 2: Separate FOMC events from other macro events
@@ -313,22 +461,20 @@ def prune_phantom_entries(
 
         yr_str = str(d_obj.year)
 
+        # Drop FOMC press-conference duplicate rows (canonical decision row represents the meeting)
+        if "press conference" in ev["event"].lower():
+            pruned.append({**ev, "_prune_reason": "DUPLICATE_FOMC_PRESS_CONFERENCE"})
+            continue
+
         # Check A: If official calendar has entries for this year, date MUST match official schedule
         has_official_year = any(od.startswith(yr_str) for od in official_fomc_dates)
         if has_official_year and d_str not in official_fomc_dates:
-            # Check if this is merely a press conference on the same day as decision
-            if "press conference" in ev["event"].lower():
-                # Allow press conference if it matches official meeting date; otherwise prune
-                pruned.append({**ev, "_prune_reason": f"PHANTOM_FOMC_DATE_NOT_IN_OFFICIAL_FED_CALENDAR (Year {yr_str})"})
-                continue
             pruned.append({**ev, "_prune_reason": f"PHANTOM_FOMC_DECISION_DATE_NOT_IN_OFFICIAL_FED_CALENDAR (Year {yr_str})"})
             continue
 
         # Check B: Duplicate date deduplication
         if d_str in seen_fomc_dates:
-            # Already have canonical decision for this date
-            if "press conference" not in ev["event"].lower():
-                continue
+            continue
 
         # Check C: Proximity collision (< 25 days) with already accepted FOMC decision
         is_collision = False
@@ -347,16 +493,36 @@ def prune_phantom_entries(
         seen_fomc_dates.add(d_str)
         clean_fomc.append(ev)
 
-    # Step 4: Deduplicate non-FOMC events
+    # Step 4: Deduplicate non-FOMC events and repair misclassified categories
     seen_keys: Set[Tuple[str, str]] = set()
     clean_other: List[Dict[str, str]] = []
     for ev in non_fomc_events:
+        cat = ev.get("category", "").strip().upper()
+        if cat == "CENTRAL_BANK" and not is_rbi_title(ev["event"], ev.get("country", "")):
+            ev = {**ev, "category": classify_category(ev["event"])}
         key = (ev["date"], ev["event"].lower())
         if key not in seen_keys:
             seen_keys.add(key)
             clean_other.append(ev)
 
     retained = clean_fomc + clean_other
+    enriched: List[Dict[str, str]] = []
+    for ev in retained:
+        cat = ev["category"].strip().upper()
+        ctry = normalize_country(ev["country"])
+        # Recompute so an old classification in the CSV cannot persist; markers are explicit.
+        stated = (ev.get("family") or "").strip().upper()
+        fam = stated if stated in MARKER_FAMILIES else classify_family(ev["event"], cat, ctry)
+        rel_ts = compute_release_ts_ist(ev["date"], fam, ctry, ev.get("release_ts_ist", ""))
+        enriched.append({
+            **ev,
+            "category": cat,
+            "country": ctry,
+            "impact": ev["impact"].strip().upper(),
+            "release_ts_ist": rel_ts,
+            "family": fam,
+        })
+    retained = enriched
     retained.sort(key=lambda x: (x["date"], x["country"], x["event"]))
 
     if pruned:
@@ -367,7 +533,7 @@ def prune_phantom_entries(
     return retained, pruned
 
 
-def update_macro_events() -> bool:
+def update_macro_events() -> Set[str]:
     """
     Consolidates official Federal Reserve schedule, live API events, and verified structural seeds.
     Prunes phantom entries and updates nse_macro_events.csv.
@@ -393,8 +559,8 @@ def update_macro_events() -> bool:
     # Detect and prune phantom entries
     cleaned_events, pruned_entries = prune_phantom_entries(candidate_pool, official_fomc_dates)
 
-    # Write cleaned events to CSV
-    fieldnames = ["date", "event", "category", "country", "impact"]
+    # Write cleaned events to CSV (trailing optional columns release_ts_ist, family)
+    fieldnames = ["date", "event", "category", "country", "impact", "release_ts_ist", "family"]
     with open(CSV_FILE_PATH, mode="w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
@@ -403,8 +569,10 @@ def update_macro_events() -> bool:
                 "date": ev["date"].strip(),
                 "event": ev["event"].strip(),
                 "category": ev["category"].strip().upper(),
-                "country": ev["country"].strip().upper(),
+                "country": normalize_country(ev["country"]),
                 "impact": ev["impact"].strip().upper(),
+                "release_ts_ist": ev.get("release_ts_ist", "").strip(),
+                "family": ev.get("family", "").strip().upper(),
             })
 
     logging.info(
@@ -414,17 +582,20 @@ def update_macro_events() -> bool:
         len(pruned_entries),
     )
 
-    return True
+    return official_fomc_dates
 
 
-def audit_macro_events(csv_path: Optional[str] = None) -> bool:
+def audit_macro_events(
+    csv_path: Optional[str] = None,
+    official_fomc_dates: Optional[Set[str]] = None,
+) -> bool:
     """
     Rigorous quantitative audit suite for macro events calendar.
 
     Checks:
     1. Zero Phantom Collisions: No two FOMC events within < 25 days.
-    2. Official Parity: All 2026 FOMC events match official Federal Reserve schedule.
-    3. Today's Safety Check: Asserts NO false FOMC blackout on today's session.
+    2. Official Parity: All 2026 FOMC events and any FOMC entry dated today match official Fed dates.
+    3. Regression Checks: Phantom 2026-11-04 absent, no duplicate press conferences, no misclassified labor rows.
     4. Interval Monotonicity & Schema Validation.
     """
     target_csv = csv_path or CSV_FILE_PATH
@@ -437,12 +608,15 @@ def audit_macro_events(csv_path: Optional[str] = None) -> bool:
         return False
 
     records: List[Dict[str, str]] = []
+    shape_failures: List[str] = []
     with open(target_csv, mode="r", encoding="utf-8") as f:
         reader = csv.DictReader(f)
         for r in reader:
-            records.append({k.strip(): v.strip() for k, v in r.items() if k})
+            if None in r:
+                shape_failures.append(f"Line {reader.line_num}: too many columns (unquoted comma?): {r}")
+            records.append({k.strip(): (v or "").strip() for k, v in r.items() if k})
 
-    failures: List[str] = []
+    failures: List[str] = list(shape_failures)
 
     # 1. Schema Validation
     required_fields = ["date", "event", "category", "country", "impact"]
@@ -454,12 +628,32 @@ def audit_macro_events(csv_path: Optional[str] = None) -> bool:
             datetime.strptime(r["date"], "%Y-%m-%d")
         except ValueError:
             failures.append(f"Row {idx+1}: Invalid ISO date format '{r.get('date')}'")
+            continue
+        if not re.fullmatch(r"[A-Z]{2}", r["country"]):
+            failures.append(f"Row {idx+1}: country must be a two-letter code, got '{r['country']}'")
+        if r["impact"].upper() not in VALID_IMPACTS:
+            failures.append(f"Row {idx+1}: unknown impact '{r['impact']}'")
+        if r.get("release_ts_ist"):
+            try:
+                gap = (datetime.fromisoformat(r["release_ts_ist"]).date() - date.fromisoformat(r["date"])).days
+            except ValueError:
+                gap = None
+            if gap not in (0, 1):
+                failures.append(f"Row {idx+1}: release_ts_ist '{r['release_ts_ist']}' does not match date {r['date']}")
 
-    # 2. Today's Date Audit (Crucial regression check for 2026-11-04)
+    official_2026_fomc = {
+        "2026-01-28", "2026-03-18", "2026-04-29", "2026-06-17",
+        "2026-07-29", "2026-09-16", "2026-10-28", "2026-12-09",
+    }
+    if official_fomc_dates is None:
+        official_fomc_dates = {ev["date"] for ev in fetch_fomc_official_events()}
+    known_official_fomc = official_2026_fomc | set(official_fomc_dates)
+
+    # 2. Today's Date Audit: fail only if today's FOMC entry is NOT in official Fed dates
     today_iso = date.today().strftime("%Y-%m-%d")
     today_events = [r for r in records if r["date"] == today_iso]
     for te in today_events:
-        if is_fomc_title(te["event"], te["country"]):
+        if is_fomc_title(te["event"], te["country"]) and today_iso not in known_official_fomc:
             failures.append(f"TODAY ({today_iso}) has FALSE FOMC BLACKOUT ENTRY: {te}")
 
     # Explicit check for 2026-11-04 regardless of runtime date
@@ -467,6 +661,13 @@ def audit_macro_events(csv_path: Optional[str] = None) -> bool:
     p_events = [r for r in records if r["date"] == phantom_target and is_fomc_title(r["event"], r["country"])]
     if p_events:
         failures.append(f"CRITICAL: Phantom date {phantom_target} still contains FOMC event: {p_events}")
+
+    # Check no FOMC press-conference duplicate rows or non-CB rows tagged CENTRAL_BANK
+    for r in records:
+        if is_fomc_title(r["event"], r["country"]) and "press conference" in r["event"].lower():
+            failures.append(f"Duplicate FOMC Press Conference row found: {r}")
+        if r.get("category") == "CENTRAL_BANK" and not is_fomc_title(r["event"], r.get("country", "")) and not is_rbi_title(r["event"], r.get("country", "")):
+            failures.append(f"Non-central-bank event misclassified as CENTRAL_BANK: {r}")
 
     # 3. FOMC Proximity & Recurrence Audit
     fomc_rows = [r for r in records if is_fomc_title(r["event"], r["country"]) and "press conference" not in r["event"].lower()]
@@ -482,14 +683,10 @@ def audit_macro_events(csv_path: Optional[str] = None) -> bool:
             )
 
     # 4. Official 2026 Federal Reserve Parity Check
-    official_2026_fomc = [
-        "2026-01-28", "2026-03-18", "2026-04-29", "2026-06-17",
-        "2026-07-29", "2026-09-16", "2026-10-28", "2026-12-09"
-    ]
     fomc_2026_recorded = [r["date"] for r in fomc_rows if r["date"].startswith("2026")]
 
-    missing_2026 = set(official_2026_fomc) - set(fomc_2026_recorded)
-    extra_2026 = set(fomc_2026_recorded) - set(official_2026_fomc)
+    missing_2026 = official_2026_fomc - set(fomc_2026_recorded)
+    extra_2026 = set(fomc_2026_recorded) - official_2026_fomc
 
     if missing_2026:
         failures.append(f"Missing official 2026 FOMC dates: {sorted(list(missing_2026))}")
@@ -531,8 +728,8 @@ def main():
         sys.exit(0 if passed else 1)
 
     # Default action: sync + audit
-    update_macro_events()
-    passed = audit_macro_events()
+    official_dates = update_macro_events()
+    passed = audit_macro_events(official_fomc_dates=official_dates)
     sys.exit(0 if passed else 1)
 
 
