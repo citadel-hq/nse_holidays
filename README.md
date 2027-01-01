@@ -83,3 +83,5 @@ is_event_day = not df_events[(df_events["date"] == today) & (df_events["impact"]
 if is_event_day:
     print(f"Skipping trade on {today} due to scheduled macro event risk.")
 ```
+
+The MCX refresh combines public Upstox holiday and special-session responses with Groww. It retains rows that neither source returns. The 2027 MCX seed was checked against MCX/TRD/719/2026 and includes its weekend holidays. A brief Muhurat session is separate from the regular morning and evening sessions.

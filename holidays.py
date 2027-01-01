@@ -1,3 +1,4 @@
+import csv
 import json
 import logging
 import os
@@ -70,7 +71,7 @@ def _fetch_upstox_mcx_holidays() -> List[Dict[str, str]]:
         closed_exchanges = set(entry.get("closed_exchanges", []))
         open_mcx = [x for x in entry.get("open_exchanges", []) if x.get("exchange") == "MCX"]
 
-        if holiday_type == "TRADING_HOLIDAY":
+        if holiday_type in ("TRADING_HOLIDAY", "SPECIAL_TIMING"):
             if "MCX" in closed_exchanges:
                 morning, evening = "Closed", "Closed"
             elif open_mcx:
@@ -90,11 +91,6 @@ def _fetch_upstox_mcx_holidays() -> List[Dict[str, str]]:
                     morning, evening = "Closed", "Closed"
             else:
                 continue
-        elif holiday_type == "SPECIAL_TIMING" and (
-            "laxmi" in description.lower() or "muhurat" in description.lower()
-        ):
-            # Regular morning and evening sessions remain closed; only a brief Muhurat window runs.
-            morning, evening = "Closed", "Closed"
         else:
             continue
 
@@ -327,6 +323,18 @@ def fetch_and_save_mcx_holidays(nse_fo_holidays: Optional[List[Dict]] = None) ->
     if not merged:
         logging.error("Merged MCX holiday list for %s is empty; leaving %s untouched", target_year, MCX_CSV_PATH)
         return
+
+    # The API may return just the current year or omit a holiday. Preserve
+    # existing rows unless a source supplies an updated session for that date.
+    if os.path.exists(MCX_CSV_PATH):
+        with open(MCX_CSV_PATH, encoding="utf-8-sig", newline="") as source:
+            existing = {row["date"]: row for row in csv.DictReader(source)}
+        # The synthetic/new-year and NSE-weekend fallbacks only fill gaps.
+        primary_dates = {row["date"] for row in upstox_records + groww_records}
+        merged = {**existing, **{
+            day: row for day, row in merged.items()
+            if day in primary_dates or day not in existing
+        }}
 
     mcx_df = pd.DataFrame(sorted(merged.values(), key=lambda r: r["date"]))
     mcx_df = mcx_df[["date", "holiday", "morning_session", "evening_session"]]
