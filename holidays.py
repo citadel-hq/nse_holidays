@@ -1,3 +1,4 @@
+import csv
 import json
 import logging
 import os
@@ -16,6 +17,7 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 NSE_CSV_PATH = os.path.join(SCRIPT_DIR, "nse_holidays.csv")
 MCX_CSV_PATH = os.path.join(SCRIPT_DIR, "mcx_holidays.csv")
+BACKUP_COVERAGE_PATH = os.path.join(SCRIPT_DIR, "backup_calendar_coverage.json")
 
 UPSTOX_HOLIDAYS_URL = "https://api.upstox.com/v2/market/holidays"
 GROWW_MCX_HOLIDAYS_URL = "https://groww.in/p/mcx-holidays"
@@ -209,6 +211,14 @@ def merge_holidays_by_year(existing: Set[date], fetched: Set[date]) -> tuple[Set
     return merged, alerts
 
 
+def _reviewed_backup_years(market: str) -> Set[int]:
+    try:
+        with open(BACKUP_COVERAGE_PATH, encoding="utf-8") as source:
+            return {int(year) for year in json.load(source).get(market, {})}
+    except FileNotFoundError:
+        return set()
+
+
 def fetch_and_save_holidays(csv_path: str = NSE_CSV_PATH) -> List[Dict]:
     """Fetch NSE F&O trading holidays, replace fetched years while keeping history, and save.
 
@@ -243,7 +253,16 @@ def fetch_and_save_holidays(csv_path: str = NSE_CSV_PATH) -> List[Dict]:
             logging.error(msg)
         raise RuntimeError("; ".join(alerts))
 
-    merged_dates = sorted(merged_dates_set)
+    reviewed_years = _reviewed_backup_years("nse")
+    existing_reviewed = {day for day in existing_dates if day.year in reviewed_years}
+    if reviewed_years - {day.year for day in existing_reviewed}:
+        raise RuntimeError("Reviewed NSE calendar rows are missing")
+    proposed_reviewed = {day for day in merged_dates_set if day.year in reviewed_years}
+    if proposed_reviewed != existing_reviewed:
+        logging.warning("NSE refresh proposed changes to a reviewed year. Preserving it for review.")
+    merged_dates = sorted(
+        {day for day in merged_dates_set if day.year not in reviewed_years} | existing_reviewed
+    )
     with open(csv_path, "w", encoding="utf-8", newline="\n") as f:
         for d in merged_dates:
             f.write(d.strftime("%d-%b-%Y") + "\n")
@@ -327,6 +346,23 @@ def fetch_and_save_mcx_holidays(nse_fo_holidays: Optional[List[Dict]] = None) ->
     if not merged:
         logging.error("Merged MCX holiday list for %s is empty; leaving %s untouched", target_year, MCX_CSV_PATH)
         return
+
+    reviewed_years = _reviewed_backup_years("mcx")
+    if reviewed_years:
+        with open(MCX_CSV_PATH, encoding="utf-8-sig", newline="") as source:
+            reviewed_rows = {
+                row["date"]: row for row in csv.DictReader(source)
+                if int(row["date"][:4]) in reviewed_years
+            }
+        if reviewed_years - {int(day[:4]) for day in reviewed_rows}:
+            raise RuntimeError("Reviewed MCX calendar rows are missing")
+        proposed_reviewed = {
+            day: row for day, row in merged.items() if int(day[:4]) in reviewed_years
+        }
+        if any(reviewed_rows.get(day) != row for day, row in proposed_reviewed.items()):
+            logging.warning("MCX refresh proposed changes to a reviewed year. Preserving it for review.")
+        merged = {day: row for day, row in merged.items() if int(day[:4]) not in reviewed_years}
+        merged.update(reviewed_rows)
 
     mcx_df = pd.DataFrame(sorted(merged.values(), key=lambda r: r["date"]))
     mcx_df = mcx_df[["date", "holiday", "morning_session", "evening_session"]]
