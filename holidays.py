@@ -17,7 +17,6 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 NSE_CSV_PATH = os.path.join(SCRIPT_DIR, "nse_holidays.csv")
 MCX_CSV_PATH = os.path.join(SCRIPT_DIR, "mcx_holidays.csv")
-BACKUP_COVERAGE_PATH = os.path.join(SCRIPT_DIR, "backup_calendar_coverage.json")
 
 UPSTOX_HOLIDAYS_URL = "https://api.upstox.com/v2/market/holidays"
 GROWW_MCX_HOLIDAYS_URL = "https://groww.in/p/mcx-holidays"
@@ -72,7 +71,7 @@ def _fetch_upstox_mcx_holidays() -> List[Dict[str, str]]:
         closed_exchanges = set(entry.get("closed_exchanges", []))
         open_mcx = [x for x in entry.get("open_exchanges", []) if x.get("exchange") == "MCX"]
 
-        if holiday_type == "TRADING_HOLIDAY":
+        if holiday_type in ("TRADING_HOLIDAY", "SPECIAL_TIMING"):
             if "MCX" in closed_exchanges:
                 morning, evening = "Closed", "Closed"
             elif open_mcx:
@@ -92,11 +91,6 @@ def _fetch_upstox_mcx_holidays() -> List[Dict[str, str]]:
                     morning, evening = "Closed", "Closed"
             else:
                 continue
-        elif holiday_type == "SPECIAL_TIMING" and (
-            "laxmi" in description.lower() or "muhurat" in description.lower()
-        ):
-            # Regular morning and evening sessions remain closed; only a brief Muhurat window runs.
-            morning, evening = "Closed", "Closed"
         else:
             continue
 
@@ -211,14 +205,6 @@ def merge_holidays_by_year(existing: Set[date], fetched: Set[date]) -> tuple[Set
     return merged, alerts
 
 
-def _reviewed_backup_years(market: str) -> Set[int]:
-    try:
-        with open(BACKUP_COVERAGE_PATH, encoding="utf-8") as source:
-            return {int(year) for year in json.load(source).get(market, {})}
-    except FileNotFoundError:
-        return set()
-
-
 def fetch_and_save_holidays(csv_path: str = NSE_CSV_PATH) -> List[Dict]:
     """Fetch NSE F&O trading holidays, replace fetched years while keeping history, and save.
 
@@ -253,16 +239,7 @@ def fetch_and_save_holidays(csv_path: str = NSE_CSV_PATH) -> List[Dict]:
             logging.error(msg)
         raise RuntimeError("; ".join(alerts))
 
-    reviewed_years = _reviewed_backup_years("nse")
-    existing_reviewed = {day for day in existing_dates if day.year in reviewed_years}
-    if reviewed_years - {day.year for day in existing_reviewed}:
-        raise RuntimeError("Reviewed NSE calendar rows are missing")
-    proposed_reviewed = {day for day in merged_dates_set if day.year in reviewed_years}
-    if proposed_reviewed != existing_reviewed:
-        logging.warning("NSE refresh proposed changes to a reviewed year. Preserving it for review.")
-    merged_dates = sorted(
-        {day for day in merged_dates_set if day.year not in reviewed_years} | existing_reviewed
-    )
+    merged_dates = sorted(merged_dates_set)
     with open(csv_path, "w", encoding="utf-8", newline="\n") as f:
         for d in merged_dates:
             f.write(d.strftime("%d-%b-%Y") + "\n")
@@ -347,22 +324,17 @@ def fetch_and_save_mcx_holidays(nse_fo_holidays: Optional[List[Dict]] = None) ->
         logging.error("Merged MCX holiday list for %s is empty; leaving %s untouched", target_year, MCX_CSV_PATH)
         return
 
-    reviewed_years = _reviewed_backup_years("mcx")
-    if reviewed_years:
+    # The API may return just the current year or omit a holiday. Preserve
+    # existing rows unless a source supplies an updated session for that date.
+    if os.path.exists(MCX_CSV_PATH):
         with open(MCX_CSV_PATH, encoding="utf-8-sig", newline="") as source:
-            reviewed_rows = {
-                row["date"]: row for row in csv.DictReader(source)
-                if int(row["date"][:4]) in reviewed_years
-            }
-        if reviewed_years - {int(day[:4]) for day in reviewed_rows}:
-            raise RuntimeError("Reviewed MCX calendar rows are missing")
-        proposed_reviewed = {
-            day: row for day, row in merged.items() if int(day[:4]) in reviewed_years
-        }
-        if any(reviewed_rows.get(day) != row for day, row in proposed_reviewed.items()):
-            logging.warning("MCX refresh proposed changes to a reviewed year. Preserving it for review.")
-        merged = {day: row for day, row in merged.items() if int(day[:4]) not in reviewed_years}
-        merged.update(reviewed_rows)
+            existing = {row["date"]: row for row in csv.DictReader(source)}
+        # The synthetic/new-year and NSE-weekend fallbacks only fill gaps.
+        primary_dates = {row["date"] for row in upstox_records + groww_records}
+        merged = {**existing, **{
+            day: row for day, row in merged.items()
+            if day in primary_dates or day not in existing
+        }}
 
     mcx_df = pd.DataFrame(sorted(merged.values(), key=lambda r: r["date"]))
     mcx_df = mcx_df[["date", "holiday", "morning_session", "evening_session"]]

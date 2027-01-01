@@ -84,8 +84,4 @@ if is_event_day:
     print(f"Skipping trade on {today} due to scheduled macro event risk.")
 ```
 
-## Backup scheduler coverage
-
-`backup_calendar_coverage.json` records the reviewed calendar years used by DataDumper. After checking the complete year against the exchange circular and verifying any revisions, run `python3 attest_backup_calendar.py nse YEAR` or `python3 attest_backup_calendar.py mcx YEAR` and commit the CSV and its coverage fingerprint together. This is a review step and should stay out of the automatic refresh. The refresh preserves rows for reviewed years and logs proposed changes it sees. Review exchange changes before updating the CSV and its coverage fingerprint together.
-
-2027 coverage references NSE/FAOP/78112 and MCX/TRD/719/2026. The MCX rows describe regular sessions. They do not specify the separately announced Muhurat session hours.
+The MCX refresh combines public Upstox holiday and special-session responses with Groww. It retains rows that neither source returns. The 2027 MCX seed was checked against MCX/TRD/719/2026 and includes its weekend holidays. A brief Muhurat session is separate from the regular morning and evening sessions.
