@@ -23,14 +23,14 @@ date,holiday,morning_session,evening_session
 2027-01-01,New Year Day,Open,Closed
 2027-01-26,Republic Day,Closed,Closed
 2027-03-06,Mahashivratri,Closed,Closed
-2027-03-10,Id-Ul-Fitr,Closed,Open
+2027-03-10,Id-Ul-Fitr (Ramadan Eid),Closed,Open
 2027-03-22,Holi,Closed,Open
 2027-03-26,Good Friday,Closed,Closed
 2027-04-14,Dr. Baba Saheb Ambedkar Jayanti,Closed,Open
-2027-04-15,Shri Ram Navami,Closed,Open
-2027-04-19,Shri Mahavir Jayanti,Closed,Open
+2027-04-15,Ram Navami,Closed,Open
+2027-04-19,Mahavir Jayanti,Closed,Open
 2027-05-01,Maharashtra Day,Closed,Closed
-2027-05-17,Bakri Id,Closed,Open
+2027-05-17,Bakri Id / Eid-ul-Adha,Closed,Open
 2027-06-16,Muharram,Closed,Open
 2027-08-15,Independence Day,Closed,Closed
 2027-09-04,Ganesh Chaturthi,Closed,Closed
