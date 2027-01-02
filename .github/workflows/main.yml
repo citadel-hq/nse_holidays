@@ -24,14 +24,30 @@ jobs:
           python-version: '3.10.x'
       - run: python --version
       - run: pip install -r requirements.txt
-      - run: python holidays.py  # Updates both nse_holidays.csv and mcx_holidays.csv
-      - run: python events.py
+      - name: Run offline tests
+        run: python -m unittest discover -s tests -v
+      - name: Refresh NSE and MCX holidays
+        id: holidays
+        if: github.event_name != 'pull_request'
+        continue-on-error: true
+        run: python holidays.py  # Updates nse_holidays.csv and mcx_holidays.csv independently
+      - name: Refresh macro events
+        id: events
+        if: github.event_name != 'pull_request'
+        continue-on-error: true
+        run: python events.py  # Audits temp file before replacing nse_macro_events.csv
 
-      # Commit and push all changed files if changes exist
+      # Commit and push only valid CSVs (failed files stay untouched)
       - name: GIT Commit Build Artifacts
         if: github.event_name != 'pull_request'
         run: |
           git config --global user.name "${{ env.CI_COMMIT_AUTHOR }}"
           git config --global user.email "shikharvaish28@users.noreply.github.com"
-          git add --all
+          git add -- nse_holidays.csv mcx_holidays.csv nse_macro_events.csv
           git diff --staged --quiet || (git commit -m "${{ env.CI_COMMIT_MESSAGE }}" && git push)
+
+      - name: Fail if any refresh failed
+        if: always() && github.event_name != 'pull_request' && (steps.holidays.outcome != 'success' || steps.events.outcome != 'success')
+        run: |
+          echo "::error::Calendar refresh failed (holidays=${{ steps.holidays.outcome }}, events=${{ steps.events.outcome }}). Valid CSVs were still handled independently."
+          exit 1

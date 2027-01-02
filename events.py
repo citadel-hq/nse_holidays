@@ -23,6 +23,8 @@ from datetime import datetime, date, timedelta, timezone
 from typing import Dict, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
+from refresh_utils import retry_call, staged_output
+
 try:
     from bs4 import BeautifulSoup
 except ImportError:
@@ -234,7 +236,7 @@ def is_rbi_title(title: str, country: str = "IN") -> bool:
     return "rbi" in t or (country == "IN" and "monetary policy" in t)
 
 
-def fetch_fomc_official_events() -> List[Dict[str, str]]:
+def fetch_fomc_official_events(raise_on_error: bool = False) -> List[Dict[str, str]]:
     """
     Fetch official FOMC meeting schedules directly from the Federal Reserve website.
     Parses verified rate decision dates (typically day 2 of two-day meetings).
@@ -246,11 +248,16 @@ def fetch_fomc_official_events() -> List[Dict[str, str]]:
     )
     events: List[Dict[str, str]] = []
 
-    try:
+    def _download() -> str:
         with urllib.request.urlopen(req, timeout=12) as resp:
-            html = resp.read().decode("utf-8")
+            return resp.read().decode("utf-8")
+
+    try:
+        html = retry_call("Federal Reserve FOMC calendar", _download)
     except Exception as e:
         logging.warning("Failed to fetch official Federal Reserve FOMC calendar: %s", e)
+        if raise_on_error:
+            raise
         return events
 
     months = {
@@ -329,7 +336,7 @@ def fetch_fomc_official_events() -> List[Dict[str, str]]:
     return events
 
 
-def fetch_api_events() -> List[Dict[str, str]]:
+def fetch_api_events(raise_on_error: bool = False) -> List[Dict[str, str]]:
     """Fetch live upcoming high-impact economic events from biquote API."""
     req = urllib.request.Request(
         LIVE_API_CALENDAR_URL,
@@ -337,55 +344,62 @@ def fetch_api_events() -> List[Dict[str, str]]:
     )
     fetched_events: List[Dict[str, str]] = []
 
-    try:
+    def _download():
         logging.info("Querying live economic calendar API (%s)...", LIVE_API_CALENDAR_URL)
         with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode())
-            logging.info("API returned %d events.", len(data))
+            return json.loads(resp.read().decode())
 
-            for item in data:
-                raw_time = item.get("time", "")
-                if not raw_time:
-                    continue
-                date_str = raw_time[:10]
-
-                event_name = item.get("name", "").strip()
-                country = item.get("countryCode", "US").upper()
-                impact = item.get("importance", "high").upper()
-
-                if not event_name:
-                    continue
-
-                category = classify_category(event_name)
-
-                # Standardize FOMC rate decision naming and drop duplicate press conference rows
-                if is_fomc_title(event_name, country):
-                    if "press conference" in event_name.lower():
-                        continue
-                    event_name = "US Fed FOMC Rate Decision"
-                    category = "CENTRAL_BANK"
-
-                fetched_events.append({
-                    "date": date_str,
-                    "event": event_name,
-                    "category": category,
-                    "country": country,
-                    "impact": impact,
-                })
+    try:
+        data = retry_call("Live economic calendar API", _download)
     except Exception as e:
         logging.warning("API fetch encountered error: %s.", e)
+        if raise_on_error:
+            raise
+        return fetched_events
+
+    logging.info("API returned %d events.", len(data))
+
+    for item in data:
+        raw_time = item.get("time", "")
+        if not raw_time:
+            continue
+        date_str = raw_time[:10]
+
+        event_name = item.get("name", "").strip()
+        country = item.get("countryCode", "US").upper()
+        impact = item.get("importance", "high").upper()
+
+        if not event_name:
+            continue
+
+        category = classify_category(event_name)
+
+        # Standardize FOMC rate decision naming and drop duplicate press conference rows
+        if is_fomc_title(event_name, country):
+            if "press conference" in event_name.lower():
+                continue
+            event_name = "US Fed FOMC Rate Decision"
+            category = "CENTRAL_BANK"
+
+        fetched_events.append({
+            "date": date_str,
+            "event": event_name,
+            "category": category,
+            "country": country,
+            "impact": impact,
+        })
 
     return fetched_events
 
 
-def load_existing_csv() -> List[Dict[str, str]]:
+def load_existing_csv(csv_path: str = CSV_FILE_PATH) -> List[Dict[str, str]]:
     """Load existing records if CSV exists."""
-    if not os.path.exists(CSV_FILE_PATH):
+    if not os.path.exists(csv_path):
         return []
 
     existing: List[Dict[str, str]] = []
     try:
-        with open(CSV_FILE_PATH, mode="r", encoding="utf-8") as f:
+        with open(csv_path, mode="r", encoding="utf-8") as f:
             reader = csv.DictReader(f)
             for row in reader:
                 cleaned = {k.strip(): (v.strip() if v else "") for k, v in row.items() if k}
@@ -533,55 +547,63 @@ def prune_phantom_entries(
     return retained, pruned
 
 
-def update_macro_events() -> Set[str]:
-    """
-    Consolidates official Federal Reserve schedule, live API events, and verified structural seeds.
-    Prunes phantom entries and updates nse_macro_events.csv.
-    """
+def update_macro_events(csv_path: str = CSV_FILE_PATH) -> Set[str]:
+    """Refresh macro events into a temp file, audit it, and replace csv_path only on pass."""
     logging.info("Starting macro events synchronization...")
+    existing = load_existing_csv(csv_path)
 
-    # 1. Existing events
-    existing = load_existing_csv()
-
-    # 2. Static structural seeds (Budgets, verified historical elections)
-    seeds = STATIC_SEED_EVENTS
-
-    # 3. Dynamic Official Federal Reserve FOMC events
-    official_fomc = fetch_fomc_official_events()
+    official_fomc: List[Dict[str, str]] = []
+    fomc_ok = False
+    try:
+        official_fomc = fetch_fomc_official_events(raise_on_error=True)
+        fomc_ok = bool(official_fomc)
+        if not fomc_ok:
+            logging.warning("Federal Reserve FOMC calendar returned 0 events")
+    except Exception as exc:
+        logging.warning("Federal Reserve FOMC fetch failed: %s", exc)
     official_fomc_dates = {ev["date"] for ev in official_fomc}
 
-    # 4. Live API events
-    api_events = fetch_api_events()
+    api_events: List[Dict[str, str]] = []
+    api_ok = False
+    try:
+        api_events = fetch_api_events(raise_on_error=True)
+        api_ok = True
+    except Exception as exc:
+        logging.warning("Live economic calendar API fetch failed: %s", exc)
 
-    # Priority: Official Fed meetings + Live API + Seeds + Existing
-    candidate_pool = official_fomc + api_events + seeds + existing
+    if not fomc_ok and not api_ok:
+        raise RuntimeError(f"All live macro event sources failed; leaving {csv_path} untouched")
 
-    # Detect and prune phantom entries
+    candidate_pool = official_fomc + api_events + STATIC_SEED_EVENTS + existing
     cleaned_events, pruned_entries = prune_phantom_entries(candidate_pool, official_fomc_dates)
-
-    # Write cleaned events to CSV (trailing optional columns release_ts_ist, family)
     fieldnames = ["date", "event", "category", "country", "impact", "release_ts_ist", "family"]
-    with open(CSV_FILE_PATH, mode="w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        for ev in cleaned_events:
-            writer.writerow({
-                "date": ev["date"].strip(),
-                "event": ev["event"].strip(),
-                "category": ev["category"].strip().upper(),
-                "country": normalize_country(ev["country"]),
-                "impact": ev["impact"].strip().upper(),
-                "release_ts_ist": ev.get("release_ts_ist", "").strip(),
-                "family": ev.get("family", "").strip().upper(),
-            })
+
+    with staged_output(csv_path) as tmp_path:
+        with open(tmp_path, mode="w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            for ev in cleaned_events:
+                writer.writerow({
+                    "date": ev["date"].strip(),
+                    "event": ev["event"].strip(),
+                    "category": ev["category"].strip().upper(),
+                    "country": normalize_country(ev["country"]),
+                    "impact": ev["impact"].strip().upper(),
+                    "release_ts_ist": ev.get("release_ts_ist", "").strip(),
+                    "family": ev.get("family", "").strip().upper(),
+                })
+
+        if not audit_macro_events(csv_path=tmp_path, official_fomc_dates=official_fomc_dates):
+            raise RuntimeError(f"Macro events audit failed; leaving {csv_path} untouched")
+
+        os.replace(tmp_path, os.path.abspath(csv_path))
 
     logging.info(
         "Successfully updated %s with %d verified high-impact events (%d phantoms pruned).",
-        CSV_FILE_PATH,
+        csv_path,
         len(cleaned_events),
         len(pruned_entries),
     )
-
     return official_fomc_dates
 
 
@@ -724,13 +746,14 @@ def main():
     args = parser.parse_args()
 
     if args.audit:
-        passed = audit_macro_events()
-        sys.exit(0 if passed else 1)
+        sys.exit(0 if audit_macro_events() else 1)
 
-    # Default action: sync + audit
-    official_dates = update_macro_events()
-    passed = audit_macro_events(official_fomc_dates=official_dates)
-    sys.exit(0 if passed else 1)
+    try:
+        update_macro_events()
+    except Exception as exc:
+        logging.error("Macro events sync failed: %s", exc)
+        sys.exit(1)
+    sys.exit(0)
 
 
 if __name__ == "__main__":

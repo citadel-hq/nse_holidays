@@ -11,6 +11,8 @@ import pandas as pd
 from bs4 import BeautifulSoup
 from nsepython import nse_holidays
 
+from refresh_utils import atomic_write_text, retry_call
+
 # Configure logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
@@ -25,6 +27,12 @@ HTTP_HEADERS = {
     "Accept": "application/json, text/html, */*",
 }
 IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _fetch_url_text(url: str, timeout: int = 15) -> str:
+    req = urllib.request.Request(url, headers=HTTP_HEADERS)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8")
 
 
 def _parse_date(date_str: str) -> Optional[datetime]:
@@ -56,9 +64,10 @@ def _format_holiday_name(name: str) -> str:
 
 def _fetch_upstox_mcx_holidays() -> List[Dict[str, str]]:
     """Fetch MCX trading holidays and session timings from the public Upstox API."""
-    req = urllib.request.Request(UPSTOX_HOLIDAYS_URL, headers=HTTP_HEADERS)
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
+    def _load() -> Dict:
+        return json.loads(_fetch_url_text(UPSTOX_HOLIDAYS_URL, timeout=15))
+
+    payload = retry_call("Upstox MCX holidays", _load)
 
     records: List[Dict[str, str]] = []
     for entry in payload.get("data", []):
@@ -105,9 +114,7 @@ def _fetch_upstox_mcx_holidays() -> List[Dict[str, str]]:
 
 def _fetch_groww_mcx_holidays() -> List[Dict[str, str]]:
     """Fetch MCX weekday (including Jan 1 evening closure) and weekend holidays from Groww."""
-    req = urllib.request.Request(GROWW_MCX_HOLIDAYS_URL, headers=HTTP_HEADERS)
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        html = resp.read().decode("utf-8")
+    html = retry_call("Groww MCX holidays", lambda: _fetch_url_text(GROWW_MCX_HOLIDAYS_URL, timeout=15))
 
     soup = BeautifulSoup(html, "html.parser")
     records: List[Dict[str, str]] = []
@@ -211,16 +218,19 @@ def fetch_and_save_holidays(csv_path: str = NSE_CSV_PATH) -> List[Dict]:
     Raises RuntimeError on fetch, parse, or truncation failure so callers exit non-zero.
     """
     logging.info("Fetching holidays from NSE")
-    try:
+
+    def _fetch_fo() -> List[Dict]:
         resp = nse_holidays()
-        holidays = resp.get("FO", []) if isinstance(resp, dict) else []
+        items = resp.get("FO", []) if isinstance(resp, dict) else []
+        if not items:
+            raise RuntimeError("No 'FO' holidays returned from NSE")
+        return items
+
+    try:
+        holidays = retry_call("NSE holidays", _fetch_fo)
     except Exception as e:
         logging.error("Failed to fetch NSE holidays: %s", e)
         raise RuntimeError(f"NSE holiday fetch failed: {e}") from e
-
-    if not holidays:
-        logging.error("No 'FO' key or empty holiday list returned from NSE")
-        raise RuntimeError("No 'FO' holidays returned from NSE")
 
     fetched_dates: Set[date] = set()
     for item in holidays:
@@ -240,9 +250,7 @@ def fetch_and_save_holidays(csv_path: str = NSE_CSV_PATH) -> List[Dict]:
         raise RuntimeError("; ".join(alerts))
 
     merged_dates = sorted(merged_dates_set)
-    with open(csv_path, "w", encoding="utf-8", newline="\n") as f:
-        for d in merged_dates:
-            f.write(d.strftime("%d-%b-%Y") + "\n")
+    atomic_write_text(csv_path, "".join(d.strftime("%d-%b-%Y") + "\n" for d in merged_dates))
 
     logging.info(
         "Holidays saved to %s (%d total: %d existing, %d fetched)",
@@ -251,22 +259,34 @@ def fetch_and_save_holidays(csv_path: str = NSE_CSV_PATH) -> List[Dict]:
     return holidays
 
 
-def fetch_and_save_mcx_holidays(nse_fo_holidays: Optional[List[Dict]] = None) -> None:
-    """Fetch MCX trading holidays (weekday split sessions + weekend holidays) and save mcx_holidays.csv."""
+def fetch_and_save_mcx_holidays(
+    nse_fo_holidays: Optional[List[Dict]] = None,
+    csv_path: str = MCX_CSV_PATH,
+) -> List[str]:
+    """Fetch MCX trading holidays (weekday split sessions + weekend holidays) and save mcx_holidays.csv.
+
+    Raises RuntimeError if no source yields usable records (leaving csv_path untouched).
+    Returns warning messages for any partial source failure.
+    """
     upstox_records: List[Dict[str, str]] = []
     groww_records: List[Dict[str, str]] = []
+    warnings: List[str] = []
 
     try:
         logging.info("Fetching MCX holidays from Upstox API")
         upstox_records = _fetch_upstox_mcx_holidays()
     except Exception as e:
-        logging.warning("Failed to fetch MCX holidays from Upstox: %s", e)
+        msg = f"Failed to fetch MCX holidays from Upstox: {e}"
+        logging.warning(msg)
+        warnings.append(msg)
 
     try:
         logging.info("Fetching MCX holidays from Groww")
         groww_records = _fetch_groww_mcx_holidays()
     except Exception as e:
-        logging.warning("Failed to fetch MCX holidays from Groww: %s", e)
+        msg = f"Failed to fetch MCX holidays from Groww: {e}"
+        logging.warning(msg)
+        warnings.append(msg)
 
     nse_weekend_records: List[Dict[str, str]] = []
     for item in nse_fo_holidays or []:
@@ -289,8 +309,11 @@ def fetch_and_save_mcx_holidays(nse_fo_holidays: Optional[List[Dict]] = None) ->
     }
 
     if not candidate_years:
-        logging.error("No MCX holiday records retrieved from any source; leaving %s untouched", MCX_CSV_PATH)
-        return
+        msg = f"No MCX holiday records retrieved from any source; leaving {csv_path} untouched"
+        if warnings:
+            msg = f"{msg} ({'; '.join(warnings)})"
+        logging.error(msg)
+        raise RuntimeError(msg)
 
     target_year = max(candidate_years)
     year_prefix = f"{target_year}-"
@@ -321,13 +344,14 @@ def fetch_and_save_mcx_holidays(nse_fo_holidays: Optional[List[Dict]] = None) ->
         }
 
     if not merged:
-        logging.error("Merged MCX holiday list for %s is empty; leaving %s untouched", target_year, MCX_CSV_PATH)
-        return
+        msg = f"Merged MCX holiday list for {target_year} is empty; leaving {csv_path} untouched"
+        logging.error(msg)
+        raise RuntimeError(msg)
 
     # The API may return just the current year or omit a holiday. Preserve
     # existing rows unless a source supplies an updated session for that date.
-    if os.path.exists(MCX_CSV_PATH):
-        with open(MCX_CSV_PATH, encoding="utf-8-sig", newline="") as source:
+    if os.path.exists(csv_path):
+        with open(csv_path, encoding="utf-8-sig", newline="") as source:
             existing = {row["date"]: row for row in csv.DictReader(source)}
         # The synthetic/new-year and NSE-weekend fallbacks only fill gaps.
         primary_dates = {row["date"] for row in upstox_records + groww_records}
@@ -338,14 +362,35 @@ def fetch_and_save_mcx_holidays(nse_fo_holidays: Optional[List[Dict]] = None) ->
 
     mcx_df = pd.DataFrame(sorted(merged.values(), key=lambda r: r["date"]))
     mcx_df = mcx_df[["date", "holiday", "morning_session", "evening_session"]]
-    mcx_df.to_csv(MCX_CSV_PATH, index=False)
-    logging.info("MCX holidays saved to %s (%d entries)", MCX_CSV_PATH, len(mcx_df))
+    atomic_write_text(csv_path, mcx_df.to_csv(index=False))
+    logging.info("MCX holidays saved to %s (%d entries)", csv_path, len(mcx_df))
+    return warnings
+
+
+def main(nse_csv_path: str = NSE_CSV_PATH, mcx_csv_path: str = MCX_CSV_PATH) -> int:
+    """Refresh NSE and MCX independently; return 1 if either calendar fails."""
+    failed: List[str] = []
+    fo_holidays: Optional[List[Dict]] = None
+
+    try:
+        fo_holidays = fetch_and_save_holidays(csv_path=nse_csv_path)
+    except Exception as exc:
+        logging.error("NSE holiday sync failed (continuing to MCX): %s", exc)
+        failed.append("nse_holidays.csv")
+
+    try:
+        mcx_warnings = fetch_and_save_mcx_holidays(fo_holidays, csv_path=mcx_csv_path)
+        for warning in mcx_warnings:
+            logging.warning("MCX holiday sync degraded: %s", warning)
+    except Exception as exc:
+        logging.error("MCX holiday sync failed: %s", exc)
+        failed.append("mcx_holidays.csv")
+
+    if failed:
+        logging.error("Holiday sync completed with failures: %s", ", ".join(failed))
+        return 1
+    return 0
 
 
 if __name__ == '__main__':
-    try:
-        fo_holidays = fetch_and_save_holidays()
-    except Exception as exc:
-        logging.error("Aborting holiday sync: %s", exc)
-        sys.exit(1)
-    fetch_and_save_mcx_holidays(fo_holidays)
+    sys.exit(main())
